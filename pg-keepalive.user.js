@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Playground Executor KeepAlive (伴生防125s断流)
 // @namespace    pg-keepalive.companion
-// @version      0.1.2
-// @description  独立伴生油猴脚本：在 Playground Executor (gg.txt) 工具流长静默期同步注入合法 thought 心跳帧，防止 125s 空闲掐断（零侵入原脚本；含防后台标签页降频机制）。
+// @version      0.1.3
+// @description  独立伴生油猴脚本：在 Playground Executor (gg.txt) 工具流长静默期同步注入合法 thought 心跳帧，防止 125s 空闲掐断（零侵入原脚本；含防后台降频、WS防断连与一键脱敏诊断报告）。
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
 // @inject-into  content
@@ -16,7 +16,7 @@
     "use strict";
 
     const STARTED_ATTR = "data-pg-keepalive-started";
-    const VERSION = "0.1.2";
+    const VERSION = "0.1.3";
 
     // =========================================================================
     // 1. Content-Script Bootstrap: CSP Nonce Page-World Injection + Self-Check
@@ -140,19 +140,18 @@
     const W = window;
     const CFG_STORAGE_KEY = "pg_keepalive_cfg_v1";
     const TPL_STORAGE_KEY = "pg_keepalive_chunk_tpl_v2";
-    const CFG_SCHEMA_VERSION = 2;
+    const CFG_SCHEMA_VERSION = 3;
     const TOKEN_PLACEHOLDER = "__PG_KA_TOKEN__";
-    const DEFAULT_THINK_TOKEN = "\u2060\u200b"; // Word Joiner + Zero-Width Space (not stripped by Go strings.TrimSpace)
+    const DEFAULT_THINK_TOKEN = "\u2060\u200b"; // Word Joiner + Zero-Width Space
     const MAX_BACKPRESSURE_BYTES = 512 * 1024;
     const MAX_CHUNK_CAPTURE_CHARS = 32 * 1024;
     const MAX_LEADING_BUF_CHARS = 64;
-    const MAX_UP_SAMPLES = 8;
+    const MAX_UP_SAMPLES = 6;
     const MAX_DOWN_SAMPLES = 20;
+    const MAX_HISTORY_ITEMS = 12;
+    const MAX_WS_EVENTS = 12;
+    const WS_PING_IDLE_MS = 25000; // Prevents Clash/airport 60s idle WS drop while waiting for TTFT
 
-    // Live-verified MakerSuiteService/GenerateContent streaming chunk format (verified on gcli 4H / 4N / 4A):
-    // Wire stream is `[[ chunk_0, chunk_1, ... ]]` (streaming chunks live at depth === 2).
-    // Thought part: [null, "<text>", null x10, 1] (textIdx=1, flagIdx=12, len=13).
-    // chunk[1..] (usage metadata & trace id) intentionally omitted to keep token counts untouched.
     const BUILTIN_CHUNK_TEMPLATE = {
         chunkJson: JSON.stringify([[[[[[null, TOKEN_PLACEHOLDER, null, null, null, null, null, null, null, null, null, null, 1]], "model"]]]]),
         textIdx: 1,
@@ -165,14 +164,13 @@
         manual: false
     };
 
-    // 30s default interval guarantees worst-case gap <= 89.9s even under Chrome's 60s background-tab throttling
-    // (29.9s + 60s = 89.9s < 100s Cloudflare & < 125s gcli), while 45 heartbeats preserve the ~22.5 min fuse window.
     const DEFAULT_CFG = {
         cfgVersion: CFG_SCHEMA_VERSION,
         enabled: true,
         heartbeatIntervalMs: 30000,
         maxHeartbeats: 45,
         aggressiveFirstChunk: false,
+        wsLinkKeepAlive: true,
         thinkToken: DEFAULT_THINK_TOKEN,
         debugLog: true,
         showWidget: true
@@ -187,14 +185,22 @@
         wsUrl: "",
         wsCount: 0,
         sockets: new Set(),
-        activeSessions: new Map(), // requestId -> session
+        socketMeta: new Map(),     // ws -> { lastTrafficAt, lastSubPingAt, registered, subTierKnown, subTier, origSend }
+        activeSessions: new Map(), // requestId -> stream session
+        activeNonStreamCount: 0,   // tracks active non-stream requests for WS link keepalive
+        lastNonStreamModel: "",
+        lastNonStreamAt: 0,
         tickerMode: "idle",        // "idle" | "main" | "worker"
         stats: {
-            totalRequests: 0,
+            totalStreamRequests: 0,
+            totalNonStreamRequests: 0,
             totalHeartbeats: 0,
+            totalWsSubPings: 0,
             lastHeartbeatAt: 0,
             lastLearnedAt: 0
         },
+        history: [],               // ring buffer of recent completed/failed requests (sanitized)
+        wsEvents: [],              // ring buffer of WS open/registered/close/error events with close codes
         samples: {
             down: [],
             up: []
@@ -221,8 +227,7 @@
 
     function normalizeCfg(raw) {
         const src = raw && typeof raw === "object" ? Object.assign({}, raw) : {};
-        // Auto-migrate untouched v0.1.0/v0.1.1 defaults (45s / 30 times) -> v0.1.2 background-safe defaults (30s / 45 times)
-        if ((src.cfgVersion || 1) < CFG_SCHEMA_VERSION) {
+        if ((src.cfgVersion || 1) < 2) {
             if (src.heartbeatIntervalMs === 45000 && src.maxHeartbeats === 30) {
                 src.heartbeatIntervalMs = DEFAULT_CFG.heartbeatIntervalMs;
                 src.maxHeartbeats = DEFAULT_CFG.maxHeartbeats;
@@ -234,6 +239,7 @@
             heartbeatIntervalMs: clampInt(src.heartbeatIntervalMs, 15000, 90000, DEFAULT_CFG.heartbeatIntervalMs),
             maxHeartbeats: clampInt(src.maxHeartbeats, 0, 200, DEFAULT_CFG.maxHeartbeats),
             aggressiveFirstChunk: src.aggressiveFirstChunk === true,
+            wsLinkKeepAlive: src.wsLinkKeepAlive !== false,
             thinkToken: typeof src.thinkToken === "string" && src.thinkToken.length > 0 ? src.thinkToken : DEFAULT_THINK_TOKEN,
             debugLog: src.debugLog !== false,
             showWidget: src.showWidget !== false
@@ -301,8 +307,57 @@
         updateUi();
     }
 
+    function pushBounded(arr, item, maxLen) {
+        arr.push(item);
+        if (arr.length > maxLen) arr.shift();
+    }
+
+    // Privacy-safe JSON string scrubber: replaces string literals >= 8 chars (except "model" & v1_ trace prefix) with "<STR:len>"
+    function redactChunkText(raw) {
+        if (typeof raw !== "string" || !raw) return "";
+        let out = "";
+        let inStr = false;
+        let esc = false;
+        let strBuf = "";
+        for (let i = 0; i < raw.length; i++) {
+            const ch = raw.charAt(i);
+            if (!inStr) {
+                if (ch === "\"") {
+                    inStr = true;
+                    esc = false;
+                    strBuf = "";
+                } else {
+                    out += ch;
+                }
+            } else {
+                if (esc) {
+                    strBuf += ch;
+                    esc = false;
+                } else if (ch === "\\") {
+                    strBuf += ch;
+                    esc = true;
+                } else if (ch === "\"") {
+                    inStr = false;
+                    if (strBuf.length < 8 || strBuf === "model") {
+                        out += "\"" + strBuf + "\"";
+                    } else if (strBuf.indexOf("v1_") === 0) {
+                        out += "\"v1_<TRACE:" + strBuf.length + ">\"";
+                    } else {
+                        out += "\"<STR:" + strBuf.length + ">\"";
+                    }
+                } else {
+                    strBuf += ch;
+                }
+            }
+        }
+        if (inStr) {
+            out += "\"<UNCLOSED_STR:" + strBuf.length + ">";
+        }
+        return out;
+    }
+
     // =========================================================================
-    // 3. Shared Anti-Throttling Ticker (Web Worker with Seamless Main Fallback)
+    // 3. Shared Anti-Throttling Ticker (Web Worker + WS Link KeepAlive)
     // =========================================================================
     const ticker = (function createSharedTicker() {
         let running = false;
@@ -313,14 +368,42 @@
         let workerDisabled = false;
         let workerWatchdog = null;
 
-        function runAllSessionTicksSync() {
-            if (state.activeSessions.size === 0) {
+        function hasActiveWork() {
+            return state.activeSessions.size > 0 || state.activeNonStreamCount > 0;
+        }
+
+        function runAllTicksSync() {
+            if (!hasActiveWork()) {
                 stop();
                 return;
+            }
+            const now = Date.now();
+            if ( typeof document !== "undefined" && document.hidden ) {
+                state.activeSessions.forEach(function (s) { s.wasHidden = true; });
             }
             state.activeSessions.forEach(function (session) {
                 onHeartbeatTickSync(session);
             });
+            // WS link keepalive: if an active request (e.g. 4A waiting >25s for first chunk, or non-stream)
+            // leaves the WebSocket completely silent, send gg.txt's idempotent `{type:"subscription"}` frame
+            // so Clash / airport proxies with 60s WS idle timeout don't drop the socket (`ws_close 1006`).
+            if (state.cfg.enabled && state.cfg.wsLinkKeepAlive) {
+                state.socketMeta.forEach(function (meta, ws) {
+                    if (!ws || ws.readyState !== 1 || !meta.registered || !meta.subTierKnown) return;
+                    if (now - meta.lastTrafficAt < WS_PING_IDLE_MS) return;
+                    if (now - meta.lastSubPingAt < WS_PING_IDLE_MS) return;
+                    if (ws.bufferedAmount > MAX_BACKPRESSURE_BYTES) return;
+                    try {
+                        meta.origSend.call(ws, JSON.stringify({
+                            type: "subscription",
+                            subscriptionTier: meta.subTier
+                        }));
+                        meta.lastTrafficAt = now;
+                        meta.lastSubPingAt = now;
+                        state.stats.totalWsSubPings += 1;
+                    } catch (_) {}
+                });
+            }
         }
 
         function stopMainTimer() {
@@ -332,7 +415,7 @@
 
         function startMainTimer() {
             if (mainTimer !== null) return;
-            mainTimer = W.setInterval(runAllSessionTicksSync, 1000);
+            mainTimer = W.setInterval(runAllTicksSync, 1000);
             state.tickerMode = "main";
         }
 
@@ -368,7 +451,6 @@
                         });
                         targetUrl = pol.createScriptURL(workerUrl);
                     } catch (_) {
-                        // Policy creation blocked by CSP; fall back quietly to main-thread timer
                         workerDisabled = true;
                         destroyWorker();
                         return;
@@ -384,13 +466,12 @@
                             W.clearTimeout(workerWatchdog);
                             workerWatchdog = null;
                         }
-                        // Worker is proven alive: hand off from main-thread timer to drift-free Worker
                         stopMainTimer();
                         state.tickerMode = "worker";
                         logInfo("已启用独立 Web Worker 计时器（完全免疫后台标签页降频）");
                         updateUi();
                     }
-                    runAllSessionTicksSync();
+                    runAllTicksSync();
                 };
                 w.onerror = function () {
                     workerDisabled = true;
@@ -434,7 +515,7 @@
         }
 
         function ensureRunning() {
-            if (state.activeSessions.size > 0) {
+            if (hasActiveWork()) {
                 start();
             } else {
                 stop();
@@ -443,15 +524,17 @@
 
         if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
             document.addEventListener("visibilitychange", function () {
-                if (!document.hidden && state.activeSessions.size > 0) {
-                    runAllSessionTicksSync();
+                if (document.hidden) {
+                    state.activeSessions.forEach(function (s) { s.wasHidden = true; });
+                } else if (hasActiveWork()) {
+                    runAllTicksSync();
                 }
             });
         }
 
         return {
             ensureRunning: ensureRunning,
-            runNow: runAllSessionTicksSync,
+            runNow: runAllTicksSync,
             stop: stop
         };
     })();
@@ -586,10 +669,6 @@
 
     // =========================================================================
     // 5. Synchronous Incremental JSON Lexical State Machine
-    //    MakerSuiteService wire framing: `[[ chunk_0, chunk_1, ... ]]`
-    //    - depth === 1: outer `batches` array `[ ... ]`
-    //    - depth === 2: inner `batch` stream array `[ chunk_0, chunk_1, ... ]`
-    //    - depth >= 3: inside an individual `chunk`
     // =========================================================================
     function advanceLexicalState(session, text) {
         if (!text || session.closed || session.nonArrayResponse) return;
@@ -752,10 +831,15 @@
         }
     }
 
-    // Synchronous prefix reconciliation for Aggressive Mode (strips optional `)]}'` + `[[` if opened synthetically)
     function processRealChunkSync(session, chunkBody) {
+        const now = Date.now();
+        if (!session.hasRealChunk) {
+            session.firstChunkAt = now;
+        }
         session.hasRealChunk = true;
-        session.lastChunkAt = Date.now();
+        session.realChunks += 1;
+        session.realBytes += chunkBody.length;
+        session.lastChunkAt = now;
         session.warnedMidChunk = false;
 
         if (!session.awaitingRealPrefix) {
@@ -843,7 +927,7 @@
     }
 
     // =========================================================================
-    // 6. Session Lifecycle & Synchronous Heartbeat Injection
+    // 6. Session Lifecycle, Blackbox History & Synchronous Heartbeat Injection
     // =========================================================================
     function createSession(requestId, model, ws, origSend) {
         const now = Date.now();
@@ -853,8 +937,11 @@
             ws: ws,
             origSend: origSend,
             startedAt: now,
+            firstChunkAt: 0,
             lastChunkAt: now,
             hasRealChunk: false,
+            realChunks: 0,
+            realBytes: 0,
             seenRootOpen: false,
             seenBatchOpen: false,
             syntheticOpened: false,
@@ -875,32 +962,83 @@
             chunkBuf: "",
             learnedTemplateThisSession: false,
             injectedCount: 0,
+            hbAtSec: [],
+            skipReasons: {},
+            wasHidden: typeof document !== "undefined" ? Boolean(document.hidden) : false,
             fuseTripped: false,
             warnedNoTemplate: false,
             warnedMidChunk: false
         };
     }
 
-    function destroySession(socketSessions, requestId, reason) {
+    function noteSkip(session, reasonKey) {
+        session.skipReasons[reasonKey] = (session.skipReasons[reasonKey] || 0) + 1;
+    }
+
+    function destroySession(socketSessions, requestId, reason, extraInfo) {
         const session = socketSessions.get(requestId);
         if (!session) return;
         socketSessions.delete(requestId);
         state.activeSessions.delete(requestId);
-        if (session.injectedCount > 0 || reason === "server_cancel" || reason === "ws_close") {
+
+        const now = Date.now();
+        const durSec = Number(((now - session.startedAt) / 1000).toFixed(1));
+        const firstSec = session.firstChunkAt ? Number(((session.firstChunkAt - session.startedAt) / 1000).toFixed(1)) : null;
+
+        pushBounded(state.history, {
+            id: requestId.slice(0, 12),
+            stream: true,
+            model: session.model,
+            startedAtIso: new Date(session.startedAt).toISOString(),
+            durationSec: durSec,
+            firstChunkSec: firstSec,
+            realChunks: session.realChunks,
+            realBytes: session.realBytes,
+            injectedCount: session.injectedCount,
+            hbAtSec: session.hbAtSec.slice(0, 20),
+            skipReasons: Object.assign({}, session.skipReasons),
+            endReason: reason,
+            detail: extraInfo || null,
+            finalDepth: session.depth,
+            wasHidden: session.wasHidden,
+            tickerMode: state.tickerMode
+        }, MAX_HISTORY_ITEMS);
+
+        if (session.injectedCount > 0 || reason !== "stream_end") {
             logInfo(
                 "结束会话 " + requestId.slice(0, 12) +
-                " (" + reason + "), 耗时 " + ((Date.now() - session.startedAt) / 1000).toFixed(1) +
-                "s, 注入心跳 " + session.injectedCount + " 次"
+                " (" + reason + (extraInfo && extraInfo.code ? ":" + extraInfo.code : "") +
+                "), 耗时 " + durSec + "s, 真实块 " + session.realChunks +
+                ", 注入心跳 " + session.injectedCount + " 次"
             );
         }
         ticker.ensureRunning();
         updateUi();
     }
 
-    function clearSocketSessions(socketSessions, reason) {
+    function clearSocketSessions(socketSessions, nonStreamMap, reason, closeDetail) {
         const ids = Array.from(socketSessions.keys());
         for (let i = 0; i < ids.length; i++) {
-            destroySession(socketSessions, ids[i], reason);
+            destroySession(socketSessions, ids[i], reason, closeDetail);
+        }
+        if (nonStreamMap && nonStreamMap.size > 0) {
+            const now = Date.now();
+            nonStreamMap.forEach(function (ns, rid) {
+                state.activeNonStreamCount = Math.max(0, state.activeNonStreamCount - 1);
+                pushBounded(state.history, {
+                    id: rid.slice(0, 12),
+                    stream: false,
+                    model: ns.model,
+                    startedAtIso: new Date(ns.startedAt).toISOString(),
+                    durationSec: Number(((now - ns.startedAt) / 1000).toFixed(1)),
+                    endReason: reason,
+                    detail: closeDetail || null,
+                    note: "非流式请求(心跳无法注入)"
+                }, MAX_HISTORY_ITEMS);
+            });
+            nonStreamMap.clear();
+            ticker.ensureRunning();
+            updateUi();
         }
     }
 
@@ -911,6 +1049,7 @@
 
         if (state.cfg.maxHeartbeats > 0 && session.injectedCount >= state.cfg.maxHeartbeats) {
             session.fuseTripped = true;
+            noteSkip(session, "fuse_capped");
             logWarn(
                 "会话 " + session.requestId.slice(0, 12) +
                 " 已达单轮最大心跳熔断上限 (" + state.cfg.maxHeartbeats + " 次)，停止继续注入"
@@ -923,12 +1062,14 @@
         if (idleMs < state.cfg.heartbeatIntervalMs) return;
 
         if (session.ws.bufferedAmount > MAX_BACKPRESSURE_BYTES) {
+            noteSkip(session, "backpressure");
             logWarn("WebSocket 发送缓冲拥塞 (" + session.ws.bufferedAmount + " B)，跳过本拍心跳");
             return;
         }
 
         const hbChunk = renderTemplateChunk(state.template, state.cfg.thinkToken);
         if (!hbChunk) {
+            noteSkip(session, "no_template");
             if (!session.warnedNoTemplate) {
                 session.warnedNoTemplate = true;
                 logWarn("心跳模板不可用，跳过本次注入");
@@ -974,13 +1115,18 @@
                 modeTag = "aggressive-after-open";
             }
         } else {
-            if (!session.warnedMidChunk && session.hasRealChunk) {
+            if (!session.hasRealChunk) {
+                noteSkip(session, "waiting_first_chunk_conservative");
+            } else {
+                noteSkip(session, "mid_chunk_d" + session.depth + (session.inString ? "_str" : ""));
+            }
+            if (!session.warnedMidChunk) {
                 session.warnedMidChunk = true;
                 logWarn(
                     "会话 " + session.requestId.slice(0, 12) +
-                    " 当前不在安全边界 (depth=" + session.depth +
-                    ", inString=" + session.inString +
-                    ", hasChunk=" + session.hasChunk + ")，安全跳过心跳"
+                    (session.hasRealChunk
+                        ? (" 当前不在安全边界 (depth=" + session.depth + ", inString=" + session.inString + ")，安全跳过心跳")
+                        : " 已超阈值但 Google 尚未返回首包（保守档不伪造首包；若 4A 无思考直出工具需保活可开启激进档）")
                 );
             }
             return;
@@ -993,10 +1139,14 @@
                 chunkBody: injectBody
             });
             session.origSend.call(session.ws, wireMsg);
-            session.lastChunkAt = Date.now();
+            const now = Date.now();
+            session.lastChunkAt = now;
             session.injectedCount += 1;
+            session.hbAtSec.push(Number(((now - session.startedAt) / 1000).toFixed(1)));
+            const meta = state.socketMeta.get(session.ws);
+            if (meta) meta.lastTrafficAt = now;
             state.stats.totalHeartbeats += 1;
-            state.stats.lastHeartbeatAt = session.lastChunkAt;
+            state.stats.lastHeartbeatAt = now;
             logInfo(
                 "已注入第 " + session.injectedCount + "/" +
                 (state.cfg.maxHeartbeats || "∞") + " 拍心跳 [" + modeTag + "/" + state.tickerMode + "] -> " +
@@ -1005,6 +1155,7 @@
             );
             updateUi();
         } catch (err) {
+            noteSkip(session, "send_exception");
             logWarn("发送心跳失败:", err);
         }
     }
@@ -1016,21 +1167,45 @@
         return String(urlStr || "").includes("/api/playground/ws");
     }
 
-    function pushBounded(arr, item, maxLen) {
-        arr.push(item);
-        if (arr.length > maxLen) arr.shift();
-    }
-
     function attachProxyToSocket(ws, urlStr) {
         const socketSessions = new Map();
+        const nonStreamSessions = new Map();
         const origSend = ws.send;
-        state.wsCount += 1;
+        const wsSeq = ++state.wsCount;
         state.wsUrl = urlStr;
         state.sockets.add(ws);
 
-        logInfo("已拦截目标 WebSocket 连接:", urlStr);
+        const meta = {
+            seq: wsSeq,
+            openedAt: Date.now(),
+            lastTrafficAt: Date.now(),
+            lastSubPingAt: 0,
+            registered: false,
+            subTierKnown: false,
+            subTier: null,
+            origSend: origSend
+        };
+        state.socketMeta.set(ws, meta);
+
+        pushBounded(state.wsEvents, {
+            seq: wsSeq,
+            tIso: new Date().toISOString(),
+            event: "connect",
+            hidden: typeof document !== "undefined" ? Boolean(document.hidden) : false
+        }, MAX_WS_EVENTS);
+        logInfo("已拦截目标 WebSocket 连接 (#" + wsSeq + "):", urlStr);
+
+        ws.addEventListener("open", function () {
+            meta.lastTrafficAt = Date.now();
+            pushBounded(state.wsEvents, {
+                seq: wsSeq,
+                tIso: new Date().toISOString(),
+                event: "open"
+            }, MAX_WS_EVENTS);
+        });
 
         ws.addEventListener("message", function (ev) {
+            meta.lastTrafficAt = Date.now();
             let msg;
             try {
                 if (typeof ev.data !== "string") return;
@@ -1041,7 +1216,13 @@
             if (!msg || typeof msg !== "object") return;
 
             if (msg.type === "registered") {
+                meta.registered = true;
                 state.wsConnected = true;
+                pushBounded(state.wsEvents, {
+                    seq: wsSeq,
+                    tIso: new Date().toISOString(),
+                    event: "registered"
+                }, MAX_WS_EVENTS);
                 updateUi();
                 return;
             }
@@ -1051,18 +1232,36 @@
                 const isStream = msg.stream === true;
                 const model = String(msg.model || "");
                 pushBounded(state.samples.down, {
-                    t: Date.now(),
+                    tIso: new Date().toISOString(),
                     type: "request",
-                    requestId: rid,
+                    requestId: rid.slice(0, 12),
                     stream: isStream,
                     model: model
                 }, MAX_DOWN_SAMPLES);
-                if (!rid || !isStream) return;
+                if (!rid) return;
+
+                if (!isStream) {
+                    state.stats.totalNonStreamRequests += 1;
+                    state.lastNonStreamModel = model;
+                    state.lastNonStreamAt = Date.now();
+                    if (!nonStreamSessions.has(rid)) {
+                        state.activeNonStreamCount += 1;
+                    }
+                    nonStreamSessions.set(rid, { requestId: rid, model: model, startedAt: Date.now() });
+                    logWarn(
+                        "收到非流式请求 (model=" + model + ", id=" + rid.slice(0, 12) +
+                        ")！非流式无法注入流心跳，若超过 125s 仍会被网关掐断。请在酒馆去掉『假流式-/抗截断-』模型前缀并开启流式传输！"
+                    );
+                    ticker.ensureRunning();
+                    updateUi();
+                    return;
+                }
+
                 destroySession(socketSessions, rid, "replaced");
                 const session = createSession(rid, model, ws, origSend);
                 socketSessions.set(rid, session);
                 state.activeSessions.set(rid, session);
-                state.stats.totalRequests += 1;
+                state.stats.totalStreamRequests += 1;
                 state.samples.up = [];
                 ticker.ensureRunning();
                 updateUi();
@@ -1072,26 +1271,78 @@
             if (msg.type === "cancel") {
                 const rid = String(msg.requestId || "").trim();
                 pushBounded(state.samples.down, {
-                    t: Date.now(),
+                    tIso: new Date().toISOString(),
                     type: "cancel",
-                    requestId: rid
+                    requestId: rid.slice(0, 12)
                 }, MAX_DOWN_SAMPLES);
-                if (rid) destroySession(socketSessions, rid, "server_cancel");
+                if (rid) {
+                    if (nonStreamSessions.has(rid)) {
+                        const ns = nonStreamSessions.get(rid);
+                        nonStreamSessions.delete(rid);
+                        state.activeNonStreamCount = Math.max(0, state.activeNonStreamCount - 1);
+                        pushBounded(state.history, {
+                            id: rid.slice(0, 12),
+                            stream: false,
+                            model: ns.model,
+                            startedAtIso: new Date(ns.startedAt).toISOString(),
+                            durationSec: Number(((Date.now() - ns.startedAt) / 1000).toFixed(1)),
+                            endReason: "server_cancel",
+                            note: "非流式请求被服务端取消(通常为125s超时)"
+                        }, MAX_HISTORY_ITEMS);
+                        ticker.ensureRunning();
+                        updateUi();
+                    }
+                    destroySession(socketSessions, rid, "server_cancel");
+                }
             }
         });
 
-        ws.addEventListener("close", function () {
+        ws.addEventListener("close", function (ev) {
             state.sockets.delete(ws);
+            state.socketMeta.delete(ws);
             if (state.sockets.size === 0) state.wsConnected = false;
-            clearSocketSessions(socketSessions, "ws_close");
+            const closeDetail = {
+                code: ev && typeof ev.code === "number" ? ev.code : 0,
+                reason: ev && ev.reason ? String(ev.reason).slice(0, 120) : "",
+                wasClean: Boolean(ev && ev.wasClean),
+                hidden: typeof document !== "undefined" ? Boolean(document.hidden) : false
+            };
+            pushBounded(state.wsEvents, Object.assign({
+                seq: wsSeq,
+                tIso: new Date().toISOString(),
+                event: "close"
+            }, closeDetail), MAX_WS_EVENTS);
+            clearSocketSessions(socketSessions, nonStreamSessions, "ws_close", closeDetail);
         });
 
         ws.addEventListener("error", function () {
-            clearSocketSessions(socketSessions, "ws_error");
+            pushBounded(state.wsEvents, {
+                seq: wsSeq,
+                tIso: new Date().toISOString(),
+                event: "error",
+                hidden: typeof document !== "undefined" ? Boolean(document.hidden) : false
+            }, MAX_WS_EVENTS);
         });
 
         ws.send = function (data) {
-            if (typeof data !== "string" || data.indexOf("\"requestId\"") === -1) {
+            meta.lastTrafficAt = Date.now();
+            if (typeof data !== "string") {
+                return origSend.apply(this, arguments);
+            }
+
+            // Capture subscriptionTier from register/subscription frames for WS link keepalive
+            if (data.indexOf("\"subscriptionTier\"") !== -1 && data.indexOf("\"requestId\"") === -1) {
+                try {
+                    const regObj = JSON.parse(data);
+                    if (regObj && (regObj.type === "register" || regObj.type === "subscription") && "subscriptionTier" in regObj) {
+                        meta.subTierKnown = true;
+                        meta.subTier = regObj.subscriptionTier;
+                    }
+                } catch (_) {}
+                return origSend.apply(this, arguments);
+            }
+
+            if (data.indexOf("\"requestId\"") === -1) {
                 return origSend.apply(this, arguments);
             }
 
@@ -1103,7 +1354,35 @@
             }
 
             const rid = obj && obj.requestId ? String(obj.requestId).trim() : "";
-            const session = rid ? socketSessions.get(rid) : null;
+            if (!rid) {
+                return origSend.apply(this, arguments);
+            }
+
+            // Finish tracking for non-stream requests
+            if (nonStreamSessions.has(rid) && (obj.type === "response" || obj.type === "error")) {
+                const ns = nonStreamSessions.get(rid);
+                nonStreamSessions.delete(rid);
+                state.activeNonStreamCount = Math.max(0, state.activeNonStreamCount - 1);
+                pushBounded(state.history, {
+                    id: rid.slice(0, 12),
+                    stream: false,
+                    model: ns.model,
+                    startedAtIso: new Date(ns.startedAt).toISOString(),
+                    durationSec: Number(((Date.now() - ns.startedAt) / 1000).toFixed(1)),
+                    endReason: obj.type,
+                    detail: obj.type === "error" ? {
+                        status: obj.status,
+                        code: obj.error && obj.error.code,
+                        msg: obj.error && String(obj.error.message || "").slice(0, 160)
+                    } : { status: obj.status },
+                    note: "非流式请求"
+                }, MAX_HISTORY_ITEMS);
+                ticker.ensureRunning();
+                updateUi();
+                return origSend.call(this, data);
+            }
+
+            const session = socketSessions.get(rid);
             if (!session) {
                 return origSend.apply(this, arguments);
             }
@@ -1114,12 +1393,12 @@
 
                 if (state.samples.up.length < MAX_UP_SAMPLES) {
                     state.samples.up.push({
-                        t: Date.now(),
-                        requestId: rid,
+                        tIso: new Date().toISOString(),
+                        requestId: rid.slice(0, 12),
                         keys: Object.keys(obj),
                         len: rawBody.length,
-                        preview: rawBody.slice(0, 600),
-                        tail: rawBody.length > 120 ? rawBody.slice(-120) : rawBody,
+                        skeletonPreview: redactChunkText(rawBody.slice(0, 500)),
+                        skeletonTail: redactChunkText(rawBody.length > 140 ? rawBody.slice(-140) : rawBody),
                         lexAfter: {
                             seenRootOpen: session.seenRootOpen,
                             seenBatchOpen: session.seenBatchOpen,
@@ -1161,12 +1440,17 @@
                     } catch (_) {}
                     session.closed = true;
                 }
-                destroySession(socketSessions, rid, "stream_end");
+                destroySession(socketSessions, rid, "stream_end", { status: obj.status });
                 return origSend.call(this, data);
             }
 
             if (obj.type === "stream-error" || obj.type === "response" || obj.type === "error") {
-                destroySession(socketSessions, rid, obj.type);
+                const errDetail = (obj.type === "stream-error" || obj.type === "error") ? {
+                    status: obj.status,
+                    code: obj.error && obj.error.code,
+                    msg: obj.error && String(obj.error.message || "").slice(0, 180)
+                } : { status: obj.status };
+                destroySession(socketSessions, rid, obj.type, errDetail);
                 return origSend.call(this, data);
             }
 
@@ -1225,7 +1509,61 @@
     }
 
     // =========================================================================
-    // 8. Compact TrustedTypes-Safe Floating Badge & Settings Panel (Bottom-Left)
+    // 8. Sanitized 1-Click Diagnostic Report & Clipboard Helper
+    // =========================================================================
+    function buildDiagnosticReport() {
+        let executorKeepAlive = null;
+        try {
+            executorKeepAlive = W.localStorage.getItem("gogcli_pg_executor_keepalive");
+        } catch (_) {}
+        return {
+            reportVersion: VERSION,
+            exportedAtIso: new Date().toISOString(),
+            ua: typeof navigator !== "undefined" ? navigator.userAgent : "",
+            visibility: typeof document !== "undefined" ? document.visibilityState : "",
+            executorKeepAliveSetting: executorKeepAlive,
+            status: api.getStatus(),
+            wsEvents: state.wsEvents.slice(),
+            history: state.history.slice(),
+            samples: api.dumpSamples()
+        };
+    }
+
+    function copyTextFallback(text) {
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "readonly");
+            ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+            (document.body || document.documentElement).appendChild(ta);
+            ta.focus();
+            ta.select();
+            const ok = document.execCommand("copy");
+            ta.remove();
+            return Boolean(ok);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function copyDiagnosticsToClipboard(onDone) {
+        const json = JSON.stringify(buildDiagnosticReport(), null, 2);
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(json).then(function () {
+                if (onDone) onDone(true, json);
+            }, function () {
+                const ok = copyTextFallback(json);
+                if (onDone) onDone(ok, json);
+            });
+        } else {
+            const ok = copyTextFallback(json);
+            if (onDone) onDone(ok, json);
+        }
+        return json;
+    }
+
+    // =========================================================================
+    // 9. Compact TrustedTypes-Safe Floating Badge & Settings Panel (Bottom-Left)
     // =========================================================================
     function el(tag, css, text) {
         const node = document.createElement(tag);
@@ -1273,7 +1611,7 @@
         const panel = el("div", [
             "display:none",
             "margin-bottom:8px",
-            "width:304px",
+            "width:312px",
             "padding:12px",
             "border-radius:10px",
             "border:1px solid rgba(148,163,184,0.3)",
@@ -1293,7 +1631,7 @@
         const statusLine = el("div", "margin-bottom:4px;color:#cbd5e1;font-size:11px;word-break:break-all;");
         const tickerLine = el("div", "margin-bottom:4px;color:#94a3b8;font-size:11px;");
         const tplLine = el("div", "margin-bottom:8px;color:#86efac;font-size:11px;word-break:break-all;");
-        const warnLine = el("div", "display:none;margin-bottom:8px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.4);color:#fecaca;font-size:11px;");
+        const warnLine = el("div", "display:none;margin-bottom:8px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);color:#fde68a;font-size:11px;line-height:1.45;");
         panel.appendChild(statusLine);
         panel.appendChild(tickerLine);
         panel.appendChild(tplLine);
@@ -1343,7 +1681,12 @@
             saveCfg();
             updateUi();
         });
-        const aggrRow = makeToggleRow("激进档 (覆盖首块静默)", state.cfg.aggressiveFirstChunk, function (v) {
+        const wsPingRow = makeToggleRow("WS 链路防梯子空闲断连", state.cfg.wsLinkKeepAlive, function (v) {
+            state.cfg.wsLinkKeepAlive = v;
+            saveCfg();
+            updateUi();
+        });
+        const aggrRow = makeToggleRow("激进档 (4A无思考首块保活)", state.cfg.aggressiveFirstChunk, function (v) {
             state.cfg.aggressiveFirstChunk = v;
             saveCfg();
             updateUi();
@@ -1352,16 +1695,47 @@
         panel.appendChild(enabledRow.row);
         panel.appendChild(intervalRow.row);
         panel.appendChild(maxHbRow.row);
+        panel.appendChild(wsPingRow.row);
         panel.appendChild(aggrRow.row);
 
-        const btnRow = el("div", "display:flex;gap:6px;margin-top:10px;");
+        const copyBtn = el("button", [
+            "width:100%",
+            "margin-top:8px",
+            "padding:7px 10px",
+            "border-radius:6px",
+            "border:1px solid rgba(56,189,248,0.45)",
+            "background:rgba(14,116,144,0.35)",
+            "color:#e0f2fe",
+            "cursor:pointer",
+            "font-weight:600",
+            "font-size:12px"
+        ].join(";"), "📋 一键复制脱敏诊断报告（故障反馈用）");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", function () {
+            copyDiagnosticsToClipboard(function (ok, json) {
+                if (ok) {
+                    copyBtn.textContent = "✅ 已复制脱敏报告！可直接粘贴发送";
+                    copyBtn.style.borderColor = "rgba(34,197,94,0.6)";
+                } else {
+                    console.log("[PG-KeepAlive] 脱敏诊断报告:\n" + json);
+                    copyBtn.textContent = "⚠️ 剪贴板受限，已输出到 F12 控制台";
+                }
+                W.setTimeout(function () {
+                    copyBtn.textContent = "📋 一键复制脱敏诊断报告（故障反馈用）";
+                    copyBtn.style.borderColor = "rgba(56,189,248,0.45)";
+                }, 3200);
+            });
+        });
+        panel.appendChild(copyBtn);
+
+        const btnRow = el("div", "display:flex;gap:6px;margin-top:6px;");
         const btnCss = "flex:1;padding:5px 8px;border-radius:6px;border:1px solid rgba(148,163,184,0.35);background:#1e293b;color:#e2e8f0;cursor:pointer;font-size:11px;";
-        const dumpBtn = el("button", btnCss, "控制台打印样本");
+        const dumpBtn = el("button", btnCss, "控制台打印报告");
         dumpBtn.type = "button";
         dumpBtn.addEventListener("click", function () {
-            console.log("[PG-KeepAlive] 抓包样本与状态:", api.dumpSamples(), api.getStatus());
+            console.log("[PG-KeepAlive] 脱敏诊断报告:", buildDiagnosticReport());
         });
-        const resetTplBtn = el("button", btnCss, "重置为内置模板");
+        const resetTplBtn = el("button", btnCss, "重置内置模板");
         resetTplBtn.type = "button";
         resetTplBtn.addEventListener("click", function () {
             api.clearTemplate();
@@ -1393,6 +1767,7 @@
             enabledInput: enabledRow.input,
             intervalInput: intervalRow.input,
             maxHbInput: maxHbRow.input,
+            wsPingInput: wsPingRow.input,
             aggrInput: aggrRow.input
         };
         updateUi();
@@ -1407,6 +1782,8 @@
             if (s.injectedCount > maxActiveHb) maxActiveHb = s.injectedCount;
         });
 
+        const recentNonStream = state.lastNonStreamAt > 0 && (Date.now() - state.lastNonStreamAt < 180000);
+
         let dotColor = "#94a3b8";
         let label = "KeepAlive";
         if (!state.wrappedOk) {
@@ -1415,6 +1792,9 @@
         } else if (!state.cfg.enabled) {
             dotColor = "#64748b";
             label = "KeepAlive · 已暂停";
+        } else if (state.activeNonStreamCount > 0 || (recentNonStream && activeCount === 0)) {
+            dotColor = "#f59e0b";
+            label = "KeepAlive · ⚠️检测到非流式";
         } else if (activeCount > 0) {
             dotColor = "#22c55e";
             label = "KeepAlive · 活跃 " + activeCount + (maxActiveHb > 0 ? " (💓" + maxActiveHb + ")" : "");
@@ -1430,8 +1810,9 @@
         ui.pillText.textContent = label;
         ui.statusLine.textContent =
             "WS: " + (state.sockets.size > 0 ? "已接管 (" + state.sockets.size + ")" : "未连接") +
-            " | 活跃流: " + activeCount +
-            " | 累计心跳: " + state.stats.totalHeartbeats;
+            " | 流式: " + activeCount +
+            " | 心跳: " + state.stats.totalHeartbeats +
+            (state.stats.totalWsSubPings > 0 ? " | WS续连: " + state.stats.totalWsSubPings : "");
 
         const tickerLabel = state.tickerMode === "worker"
             ? "独立 Worker (免疫后台降频)"
@@ -1448,6 +1829,9 @@
         if (!state.wrappedOk) {
             ui.warnLine.style.display = "block";
             ui.warnLine.textContent = "警告：window.WebSocket 代理未激活，请检查油猴执行顺序后刷新页面。";
+        } else if (state.activeNonStreamCount > 0 || recentNonStream) {
+            ui.warnLine.style.display = "block";
+            ui.warnLine.textContent = "检测到『非流式』请求 (" + (state.lastNonStreamModel || "?") + ")！非流式无法注入流心跳，超过 125s 仍会断连。请在酒馆去掉『假流式-/抗截断-』前缀并开启流式传输！";
         } else if (state.executorStartedBeforeUs && state.wsCount === 0) {
             ui.warnLine.style.display = "block";
             ui.warnLine.textContent = "提示：检测到 Playground Executor 先于本脚本启动。若点击连接后仍显示未接管，请将本脚本排到它前面并刷新。";
@@ -1458,11 +1842,12 @@
         ui.enabledInput.checked = state.cfg.enabled;
         ui.intervalInput.value = String(Math.round(state.cfg.heartbeatIntervalMs / 1000));
         ui.maxHbInput.value = String(state.cfg.maxHeartbeats);
+        ui.wsPingInput.checked = state.cfg.wsLinkKeepAlive;
         ui.aggrInput.checked = state.cfg.aggressiveFirstChunk;
     }
 
     // =========================================================================
-    // 9. Public Console / Inspection API
+    // 10. Public Console / Inspection API (+ Markdown-Safe Short Alias `pgkaCopy`)
     // =========================================================================
     const api = {
         version: VERSION,
@@ -1471,19 +1856,19 @@
             const active = [];
             state.activeSessions.forEach(function (s) {
                 active.push({
-                    requestId: s.requestId,
+                    requestId: s.requestId.slice(0, 12),
                     model: s.model,
                     elapsedSec: Number(((Date.now() - s.startedAt) / 1000).toFixed(1)),
                     idleSec: Number(((Date.now() - s.lastChunkAt) / 1000).toFixed(1)),
-                    hasRealChunk: s.hasRealChunk,
-                    seenRootOpen: s.seenRootOpen,
-                    seenBatchOpen: s.seenBatchOpen,
+                    realChunks: s.realChunks,
                     depth: s.depth,
                     inString: s.inString,
                     hasChunk: s.hasChunk,
                     hasChunkTrailingComma: s.hasChunkTrailingComma,
                     closed: s.closed,
                     injectedCount: s.injectedCount,
+                    skipReasons: Object.assign({}, s.skipReasons),
+                    wasHidden: s.wasHidden,
                     fuseTripped: s.fuseTripped
                 });
             });
@@ -1495,11 +1880,23 @@
                 wsCount: state.wsCount,
                 wsUrl: state.wsUrl,
                 tickerMode: state.tickerMode,
+                activeNonStreamCount: state.activeNonStreamCount,
+                lastNonStreamModel: state.lastNonStreamModel,
                 cfg: Object.assign({}, state.cfg),
                 template: state.template ? Object.assign({}, state.template) : null,
                 stats: Object.assign({}, state.stats),
                 activeSessions: active
             };
+        },
+        getReport: buildDiagnosticReport,
+        copyReport: function () {
+            return copyDiagnosticsToClipboard(function (ok, json) {
+                if (ok) {
+                    console.info("[PG-KeepAlive] 脱敏诊断报告已复制到剪贴板（共 " + json.length + " 字符）");
+                } else {
+                    console.info("[PG-KeepAlive] 自动复制受限，请直接复制下方 JSON:\n" + json);
+                }
+            });
         },
         setConfig: function (partial) {
             state.cfg = normalizeCfg(Object.assign({}, state.cfg, partial || {}));
@@ -1561,6 +1958,7 @@
             processRealChunkSync: processRealChunkSync,
             extractThoughtTemplateFromChunk: extractThoughtTemplateFromChunk,
             renderTemplateChunk: renderTemplateChunk,
+            redactChunkText: redactChunkText,
             onHeartbeatTickSync: onHeartbeatTickSync,
             createSession: createSession,
             runTickerNow: ticker.runNow
@@ -1568,17 +1966,24 @@
     };
 
     W.__pgKeepAlive = api;
+    // Chat-app Markdown-safe alias (no underscores, backslashes, or quotes!)
+    W.pgkaCopy = function () {
+        const json = api.copyReport();
+        if (typeof W.copy === "function") {
+            try { W.copy(json); } catch (_) {}
+        }
+        return "PG-KeepAlive 脱敏诊断报告已准备完毕 (" + json.length + " chars)";
+    };
 
     // =========================================================================
-    // 10. Boot & Self-Check
+    // 11. Boot & Self-Check
     // =========================================================================
     const ok = installWebSocketProxy();
     if (ok) {
         logInfo(
             "v" + VERSION + " 代理已激活，等待 /api/playground/ws 连接" +
             " (间隔=" + (state.cfg.heartbeatIntervalMs / 1000) + "s, 熔断=" +
-            (state.cfg.maxHeartbeats || "不限") + "次, 模板=" +
-            (state.template.builtin ? "内置实测模板" : "已缓存") + ")"
+            (state.cfg.maxHeartbeats || "不限") + "次, 诊断口令=pgkaCopy())"
         );
     } else {
         logWarn("启动自检失败：未能包裹 window.WebSocket！");
