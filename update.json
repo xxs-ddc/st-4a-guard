@@ -1,9 +1,18 @@
 {
-  "latest": "5.3.8",
+  "latest": "5.3.12",
   "url": "https://discord.com/channels/1134557553011998840/1570292892340322344",
   "notes": [
-    ""
+    "【测试】验证口令加密包下载与本地解密（TTU1）",
+    "【测试】验证酒馆助手原地无损覆写升级到 v5.3.12",
+    "【测试】验证更新公告区读取 announcement.txt"
   ],
   "minSafe": "",
-  "notice": ""
+  "notice": "",
+  "announcementPath": "announcement.txt",
+  "package": {
+    "path": "releases/twintail_v5.3.12.enc",
+    "size": 639737,
+    "sha256": "5dc63e9ad6d1c4944670c6e20bb95ff671805ec952b1ec93fbaffbb346c97ed0",
+    "format": "TTU1"
+  }
 }
