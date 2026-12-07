@@ -1,9 +1,14 @@
 {
-  "latest": "5.3.11",
+  "latest": "5.3.12",
   "url": "https://discord.com/channels/1134557553011998840/1570292892340322344",
-  "notes": [
-    ""
-  ],
+  "notes": [],
   "minSafe": "",
-  "notice": ""
+  "notice": "",
+  "announcementPath": "announcement.txt",
+  "package": {
+    "path": "releases/twintail_v5.3.12_dcpc.enc",
+    "size": 641027,
+    "sha256": "5bd98a8a39bad786e7cdbd7abe2109ece972aa46743a10dad494e846dd01f623",
+    "format": "TTU1"
+  }
 }
