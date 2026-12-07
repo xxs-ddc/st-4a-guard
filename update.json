@@ -6,9 +6,9 @@
   "notice": "",
   "announcementPath": "announcement.txt",
   "package": {
-    "path": "releases/twintail_v5.3.12_h3qy.enc",
+    "path": "releases/twintail_v5.3.12_rnmu.enc",
     "size": 640815,
-    "sha256": "9dd6f445e052fc489a77d44148862dae52ae10e221aadf60ecad1cb434b29235",
+    "sha256": "ebb4cd36e972f790ef6ac47da0270763d93885c76b60f0b74ed010f7d2cffe4f",
     "format": "TTU1"
   }
 }
