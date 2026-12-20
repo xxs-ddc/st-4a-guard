@@ -1,14 +1,14 @@
 {
-  "latest": "5.5.28",
+  "latest": "5.5.31",
   "url": "https://discord.com/channels/1134557553011998840/1570292892340322344",
   "notes": [],
   "minSafe": "",
   "notice": "",
   "announcementPath": "announcement.txt",
   "package": {
-    "path": "releases/twintail_v5.5.28_wjdt.enc",
-    "size": 2111573,
-    "sha256": "ade4b20a3986c5106c7eb1a8d018486a1f704d4ea73726d02bf0cefe94007c8c",
+    "path": "releases/twintail_v5.5.31_8teh.enc",
+    "size": 2115976,
+    "sha256": "acedf6719ba45b4554a274783fbf54214e18f559612d2eec8c6848ab56d8e228",
     "format": "TTU1"
   }
 }
